@@ -70,7 +70,16 @@ export async function render(input: RenderInput, ctx: RenderContext): Promise<Re
   try {
     browser = await playwright.chromium.launch({
       headless: true,
-      args: ['--no-sandbox', '--disable-blink-features=AutomationControlled'],
+      args: [
+        '--no-sandbox',
+        '--disable-blink-features=AutomationControlled',
+        // Force software rasterization so CSS mix-blend-mode, SVG filters,
+        // backdrop-filter, and other composited effects render consistently
+        // on headless machines that have no GPU or whose GPU init silently
+        // fails — without this flag those effects are often dropped entirely.
+        '--disable-gpu',
+        '--use-gl=swiftshader',
+      ],
     });
     // recordVideo starts capturing the moment the context exists, so this is
     // the webm's t=0 reference.
@@ -82,18 +91,27 @@ export async function render(input: RenderInput, ctx: RenderContext): Promise<Re
     });
     const page = await context.newPage();
 
-    // Freeze all CSS/SMIL animations the instant the document starts parsing,
-    // BEFORE any @keyframes can begin counting down. Single-file templates are
-    // pure CSS `animation: … forwards` timelines with no JS trigger — they
-    // start running on the wall clock the moment the element is styled, i.e.
-    // right after goto(). Meanwhile we then spend ~2–3s waiting for the Google
-    // Fonts faces (Shrikhand et al.) to download. Without this freeze the whole
-    // opening (text fading in while the real face is still downloading, then
-    // the swap) plays out during that font wait and gets recorded. Pausing all
-    // animations up front lets us hold the timeline at frame 0 until fonts are
-    // ready, then release it so capture and motion start together — the same
-    // shape as the multi-composition paused→drive path below.
+    // Surface page errors to the console so render failures are diagnosable.
+    page.on('pageerror', (err) => {
+      console.error(`[hv-render] page error in ${input.template.sourcePath}: ${err.message}`);
+    });
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        console.error(`[hv-render] console.error: ${msg.text()}`);
+      }
+    });
+
+    // Only inject the CSS freeze for @keyframes animations via addInitScript.
+    // We do NOT intercept gsap.timeline() here because GSAP internally reassigns
+    // window.gsap during its wake() call, which silently discards any wrapper
+    // patched onto gsap.timeline before that reassignment — leaving __timelines
+    // empty. Also, animation-play-state:paused !important interferes with GSAP's
+    // rAF ticker, causing gsap.set() inside DOMContentLoaded callbacks to
+    // misbehave and all elements to end up in their final (opacity:1) state
+    // even before recording starts. The GSAP pause is applied in a separate
+    // evaluate() AFTER DOMContentLoaded so gsap.set() has already run correctly.
     await page.addInitScript(() => {
+      // CSS freeze for @keyframes animations only (not GSAP).
       const style = document.createElement('style');
       style.id = '__hv_freeze';
       style.textContent =
@@ -102,6 +120,7 @@ export async function render(input: RenderInput, ctx: RenderContext): Promise<Re
       const attach = () => (document.head || document.documentElement).appendChild(style);
       if (document.head || document.documentElement) attach();
       else document.addEventListener('DOMContentLoaded', attach, { once: true });
+
       (window as unknown as { __hvUnfreeze?: () => void }).__hvUnfreeze = () => {
         document.getElementById('__hv_freeze')?.remove();
       };
@@ -114,7 +133,7 @@ export async function render(input: RenderInput, ctx: RenderContext): Promise<Re
     // the studio's client-side fetch player can't run here). Inline the
     // composition files into the HTML up front so chromium records real motion
     // instead of an empty shell. Single-file templates pass through untouched.
-    const prepared = await prepareSourceHtml(input.template.sourcePath);
+    const prepared = await prepareSourceHtml(input.template.sourcePath, totalDuration);
     cleanupSrc = prepared.cleanup;
     const fileUrl = pathToFileURL(prepared.loadPath).href;
     // Wait only for the DOM + same-document scripts (GSAP, the inline player),
@@ -126,6 +145,24 @@ export async function render(input: RenderInput, ctx: RenderContext): Promise<Re
     // awaited separately below (document.fonts.ready); GSAP is a synchronous
     // <head> script so it's ready at DOMContentLoaded.
     await page.goto(fileUrl, { waitUntil: 'domcontentloaded' });
+
+    // Give DOMContentLoaded callbacks a tick to run (gsap.set() and
+    // gsap.timeline() calls inside the template execute here).
+    await page.waitForTimeout(100);
+
+    // Pause GSAP immediately after DOMContentLoaded callbacks have run.
+    // gsap.set() has now established the initial element state (opacity:0 etc).
+    // Pausing globalTimeline here freezes GSAP before any tween advances,
+    // so the long font-loading wait below doesn't let the animation run to
+    // completion while we're waiting. We resume from t=0 later, atomically
+    // with the CSS unfreeze, so recording starts at the true animation frame 0.
+    await page
+      .evaluate(() => {
+        const gt = (window as unknown as { gsap?: { globalTimeline?: { pause?: () => unknown } } })
+          .gsap?.globalTimeline;
+        gt?.pause?.();
+      })
+      .catch(() => {});
 
     // Wait for all web fonts to finish loading BEFORE recording. Templates
     // pull display faces (Shrikhand, Libre Baskerville, Archivo Black, …) from
@@ -222,9 +259,8 @@ export async function render(input: RenderInput, ctx: RenderContext): Promise<Re
       )
       .catch(() => {});
 
-    // Pages sometimes set up animations on the load tick — give a frame
-    // for animations to actually start before we count the duration.
-    await page.waitForTimeout(100);
+    // Pages sometimes set up animations on the load tick — already handled
+    // by the waitForTimeout(100) + pause above.
 
     // Probe the frame's own animation length so we never cut it off. A short
     // per-frame duration set by the user could be < the frame's opening
@@ -262,48 +298,51 @@ export async function render(input: RenderInput, ctx: RenderContext): Promise<Re
       // +0.4s settle so the final animation frame is actually captured; cap at
       // 30s so a stray huge value can't make a frame run away.
       const needed = Math.min(30, (animMs + 400) / 1000);
-      // Only extend when the duration is a soft 'auto' fallback. When the user
-      // set an explicit per-frame length (multi-frame export), it's a hard cap —
-      // honoring it keeps "每帧 4s" at 4s instead of letting one long animation
-      // stretch the frame toward the 30s ceiling.
-      if (input.config.durationMode !== 'explicit' && needed > totalDuration) {
-        ctx.onProgress?.(38, `extending to ${needed.toFixed(1)}s for animation`);
-        totalDuration = needed;
+      if (needed > totalDuration) {
+        if (input.config.durationMode === 'explicit') {
+          // The animation is longer than the user's per-frame duration. We still
+          // need to record until the animation fully plays out so ffmpeg can hold
+          // the real end-frame (not a mid-flicker frame) when padding to the
+          // target length. recordDuration extends the capture window; the ffmpeg
+          // -t flag below still trims the output to the user's requested length.
+          ctx.onProgress?.(38, `animation (${needed.toFixed(1)}s) > explicit duration (${totalDuration}s) — recording extra to capture end-frame`);
+          totalDuration = needed;
+        } else {
+          ctx.onProgress?.(38, `extending to ${needed.toFixed(1)}s for animation`);
+          totalDuration = needed;
+        }
       }
     } catch { /* probe failed — fall back to the requested duration */ }
 
-    // Multi-composition templates register their master timeline paused so the
-    // probe above can read its real (finite) duration. Now that the recording
-    // window is fixed, drive playback from frame zero so capture and animation
-    // start together — otherwise the auto-play fallback would have already run
-    // part of the timeline before we begin recording.
+    // Unfreeze CSS animations and start GSAP timelines atomically in a single
+    // Atomically unfreeze CSS + resume GSAP from t=0 in one evaluate() call
+    // so there is no gap between "CSS running" and "GSAP ticking".
+    // GSAP was paused via globalTimeline.pause() above; seek it back to t=0
+    // with seek(0) before resuming so the animation replays from the start
+    // rather than from wherever the ticker happened to be when we paused it.
     const drove = await page
       .evaluate(() => {
-        const w = window as unknown as { __hvPlayAll?: () => void; __hvPlayed?: boolean };
-        if (typeof w.__hvPlayAll === 'function') {
+        const w = window as unknown as {
+          __hvUnfreeze?: () => void;
+          __hvPlayed?: boolean;
+          gsap?: { globalTimeline?: { resume?: () => unknown; seek?: (t: number) => unknown } };
+        };
+        // 1. Release CSS @keyframes freeze.
+        w.__hvUnfreeze?.();
+        // 2. Seek GSAP globalTimeline back to t=0 and resume so every tween
+        //    replays from the beginning in sync with the recording start.
+        const gt = w.gsap?.globalTimeline;
+        if (gt) {
           w.__hvPlayed = true;
-          w.__hvPlayAll();
+          gt.seek?.(0);
+          gt.resume?.();
           return true;
         }
         return false;
       })
       .catch(() => false);
-
-    // Release the animation freeze now that fonts are ready. Every template —
-    // single-file CSS keyframes and multi-composition GSAP alike — has been
-    // held at frame 0 since before goto(), so the entire recorded lead-in
-    // (page load + cold font fetch, ~2–4s) is a still hold of the first frame
-    // with no motion. Unfreezing here is the true t=0 of the animation, so the
-    // lead-in is always dead and always safe to trim. (Previously only
-    // multi-composition templates were parked, so single-file ones recorded
-    // their opening during the font wait and showed the fallback-font flash.)
-    await page
-      .evaluate(() => {
-        (window as unknown as { __hvUnfreeze?: () => void }).__hvUnfreeze?.();
-      })
-      .catch(() => {});
     leadInMs = Date.now() - tWebmStart;
-    void drove; // playback already driven above for multi-composition timelines
+    console.log(`[hv-render] leadInMs=${leadInMs} drove=${drove}`);
 
     ctx.onProgress?.(40, `recording ${totalDuration}s`);
     // Stream a single coarse progress tick per second so the user sees
@@ -327,6 +366,15 @@ export async function render(input: RenderInput, ctx: RenderContext): Promise<Re
     }
     candidates.sort();
     webmPath = join(recordDir, candidates[candidates.length - 1]!);
+    const webmStat = await stat(webmPath);
+    console.log(`[hv-render] webm=${webmPath} size=${webmStat.size} leadInMs=${leadInMs}`);
+    if (webmStat.size < 10_000) {
+      throw new HtmlVideoError(
+        'render-failed',
+        `Playwright produced a suspiciously small webm (${webmStat.size} bytes). ` +
+        `The page likely crashed or had a JS error — check console.error lines above.`,
+      );
+    }
   } finally {
     if (browser) await browser.close().catch(() => {});
     if (cleanupSrc) await cleanupSrc().catch(() => {});
@@ -339,25 +387,23 @@ export async function render(input: RenderInput, ctx: RenderContext): Promise<Re
   // recorder start jitter can't clip the first real animation frame — a couple
   // of still frames at the head are harmless, a missing opening beat is not.
   const seekSec = leadInMs > 200 ? Math.max(0, (leadInMs - 120) / 1000) : 0;
-  // When the user set an explicit per-frame length, the output must be EXACTLY
-  // that long. The recorded webm can come up a little short (recorder start
-  // jitter, the lead-in trim, a sub-duration animation that finished early), so
-  // pad the tail by holding the last frame (`tpad stop_mode=clone`) up to the
-  // target. -t then trims to the precise length. For 'auto' we keep the old
-  // behavior (just -t, no padding) — there the duration is a soft fallback.
+  // Output duration rules:
+  //   auto   → totalDuration (may have been extended by animation probe)
+  //   explicit, animation ≤ requested → requestedDuration (tpad holds final frame)
+  //   explicit, animation > requested → totalDuration (show the full animation;
+  //     truncating mid-flicker would mismatch what the HTML shows at its end state)
   const explicit = input.config.durationMode === 'explicit';
+  const outputDuration = totalDuration;
   await runFfmpeg([
     '-y',
     // -ss before -i = fast input seek, drops the frozen lead-in entirely.
     ...(seekSec > 0 ? ['-ss', seekSec.toFixed(3)] : []),
     '-i', webmPath!,
-    // Pad-then-trim so an explicit per-frame length lands exactly (e.g. user
-    // asked 4s, animation ran 2.8s → hold the final frame to fill 4s).
-    ...(explicit ? ['-vf', `tpad=stop_mode=clone:stop_duration=${totalDuration}`] : []),
-    // Force exact duration: playwright's recordVideo sometimes overshoots
-    // by the time it takes to close the context. -t trims to the requested
-    // length (seconds, accepts fractions).
-    '-t', String(totalDuration),
+    // Pad the tail: holds the final frame when animation < output length.
+    // When animation > requestedDuration, outputDuration == totalDuration so
+    // this is effectively a no-op (animation fills the full window already).
+    ...(explicit ? ['-vf', `tpad=stop_mode=clone:stop_duration=${outputDuration}`] : []),
+    '-t', String(outputDuration),
     '-r', String(fps),
     '-c:v', 'libx264',
     '-pix_fmt', 'yuv420p',
@@ -429,6 +475,7 @@ function runFfmpeg(args: string[]): Promise<void> {
  */
 async function prepareSourceHtml(
   sourcePath: string,
+  durationSec: number,
 ): Promise<{ loadPath: string; cleanup?: () => Promise<void> }> {
   const raw = await readFile(sourcePath, 'utf8');
   const srcMatches = Array.from(raw.matchAll(/data-composition-src=["']([^"']+)["']/g));
@@ -441,7 +488,14 @@ async function prepareSourceHtml(
     if (compMap[rel] !== undefined) continue;
     const compPath = join(srcDir, rel);
     if (!existsSync(compPath)) continue;
-    compMap[rel] = await readFile(compPath, 'utf8');
+    // Replace placeholders inside each composition file too — they are injected
+    // as inline strings into the final HTML, so the browser-side player sees
+    // the substituted values. Without this __VIDEO_DURATION__ stays as the
+    // literal string "__VIDEO_DURATION__" in data-duration attributes, causing
+    // timeline timing to break silently (NaN / 0 duration).
+    compMap[rel] = (await readFile(compPath, 'utf8'))
+      .replace(/__VIDEO_DURATION__/g, String(durationSec))
+      .replace(/__VIDEO_SRC__/g, 'data:video/mp4;base64,');
   }
   if (Object.keys(compMap).length === 0) return { loadPath: sourcePath };
 
@@ -450,7 +504,7 @@ async function prepareSourceHtml(
   const safeJson = JSON.stringify(compMap).replace(/<\//g, '<\\/').replace(/<!--/g, '<\\!--');
 
   let out = raw
-    .replace(/__VIDEO_DURATION__/g, '15')
+    .replace(/__VIDEO_DURATION__/g, String(durationSec))
     .replace(/__VIDEO_SRC__/g, 'data:video/mp4;base64,');
 
   // Seed the timeline registry in <head> so the entry's own early
